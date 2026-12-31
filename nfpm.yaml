@@ -1,0 +1,28 @@
+name: zlog
+arch: amd64
+platform: linux
+version: "0.1.0"
+release: "1"
+section: utils
+priority: optional
+maintainer: "zlog <root@localhost>"
+vendor: "zlog"
+license: "Proprietary"
+description: |
+  zlog —— 中文终端日志查看工具。
+  配置文件登记日志绝对路径，启动选日志；实时跟随、暂停翻页、
+  时间跳转、关键词 and/排除高亮；大日志分块读取不占内存。
+contents:
+  - src: zlog-linux-amd64
+    dst: /usr/bin/zlog
+    file_info:
+      mode: 0755
+  - src: config.example.yaml
+    dst: /etc/zlog/config.yaml
+    type: config
+    file_info:
+      mode: 0644
+  - src: README.md
+    dst: /usr/share/doc/zlog/README.md
+    file_info:
+      mode: 0644

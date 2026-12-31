@@ -1,0 +1,15 @@
+logs:
+  # 第一个目录：自动发现所有 .log
+  - glob: /data/projects/drone_logs/*.log
+
+  # 第二个目录：同样通配
+  # - glob: /data/projects/other_logs/*.log
+
+  # 也可以单独指定某个文件，并起个中文名便于列表和命令行直达
+  # - name: nginx错误
+  #   path: /var/log/nginx/error.log
+
+# 可选：行首时间戳格式（默认自动识别）
+# time_format: "2006-01-02 15:04:05.000"
+max_buffer_lines: 5000
+read_chunk_kb: 256
