@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"os"
 )
 
@@ -92,6 +93,67 @@ func sanitizeText(raw []byte) string {
 		}
 	}
 	return b.String()
+}
+
+// scanFileMatches 顺序扫描整个文件，按文件顺序产出命中行的行首偏移。
+// 扫描使用独立文件句柄，不修改 LogSource；done 关闭表示扫描正常结束、读取失败或已取消。
+func scanFileMatches(path string, expr *Expr, cancel <-chan struct{}) (hits <-chan int64, done <-chan struct{}) {
+	hitCh := make(chan int64, 64)
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		f, err := os.Open(path)
+		if err != nil {
+			return
+		}
+		defer f.Close()
+
+		const chunkSize = 256 * 1024
+		buf := make([]byte, chunkSize)
+		var tail []byte // 跨块保留尚未换行的残行
+		var lineOff int64
+		emit := func(lines []Line) bool {
+			for _, line := range lines {
+				if !expr.Match(line.text) {
+					continue
+				}
+				select {
+				case hitCh <- line.off:
+				case <-cancel:
+					return false
+				}
+			}
+			return true
+		}
+
+		for {
+			select {
+			case <-cancel:
+				return
+			default:
+			}
+			n, readErr := f.Read(buf)
+			if n > 0 {
+				tail = append(tail, buf[:n]...)
+				if idx := bytes.LastIndexByte(tail, '\n'); idx >= 0 {
+					lines := splitLines(tail[:idx+1], lineOff)
+					if !emit(lines) {
+						return
+					}
+					lineOff += int64(idx + 1)
+					tail = append(tail[:0], tail[idx+1:]...)
+				}
+			}
+			if readErr != nil {
+				if readErr == io.EOF && len(tail) > 0 {
+					// 文件末尾没有换行时，最后一条残行也参与匹配。
+					emit(splitLines(tail, lineOff))
+				}
+				return
+			}
+		}
+	}()
+	return hitCh, doneCh
 }
 
 // loadTail 从文件尾部倒着按块读，只保留最近的 maxLines 行。

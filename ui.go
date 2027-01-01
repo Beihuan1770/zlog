@@ -68,6 +68,15 @@ type Model struct {
 	expr       *Expr
 	filterOnly bool
 
+	// 全文件搜索状态（结果通道随每次搜索独立创建，避免旧扫描污染新状态）
+	searchKey     string
+	searchHits    []int64
+	searchHitIdx  int
+	searchRunning bool
+	searchCancel  chan struct{}
+	searchHitCh   <-chan int64
+	searchDoneCh  <-chan struct{}
+
 	// 输入（0 无 / 1 筛选关键词 / 2 时间）
 	inputMode int
 	input     string
@@ -171,6 +180,7 @@ func runTUI(m *Model) error {
 
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
+	defer m.resetSearch()
 
 	for {
 		select {
@@ -186,6 +196,11 @@ func runTUI(m *Model) error {
 			m.draw(os.Stdout)
 		case <-sigCh:
 			return nil
+		case off := <-m.searchHitCh:
+			m.searchHits = append(m.searchHits, off)
+		case <-m.searchDoneCh:
+			m.finishSearch()
+			m.draw(os.Stdout)
 		case <-ticker.C:
 			if m.tick() {
 				m.draw(os.Stdout)
@@ -320,7 +335,9 @@ func (m *Model) tick() bool {
 	added, reloaded := m.src.poll()
 	if reloaded {
 		m.unread = 0
-		m.topOff = 0
+		if m.follow {
+			m.topOff = 0
+		}
 		m.setNotice("检测到日志轮转/重置，已重新加载")
 		return true
 	}
@@ -332,6 +349,10 @@ func (m *Model) tick() bool {
 			m.unread += added
 			changed = true
 		}
+	}
+	// 全文件搜索进行中：定期刷新信息行的命中计数与「搜索中」状态
+	if m.searchRunning {
+		changed = true
 	}
 	return changed
 }
@@ -727,7 +748,18 @@ func (m *Model) viewLog(out []string) []string {
 		if m.filterOnly {
 			mode = "仅匹配"
 		}
-		parts = append(parts, fmt.Sprintf("筛选: [%s] %s", m.expr.raw, mode))
+		filterInfo := fmt.Sprintf("筛选: [%s] %s", m.expr.raw, mode)
+		if m.filterOnly {
+			filterInfo += fmt.Sprintf("（缓冲内 %d 行）", len(m.src.ring))
+		}
+		parts = append(parts, filterInfo)
+		if m.searchKey == m.expr.raw && m.searchHits != nil {
+			hitInfo := fmt.Sprintf("全文件命中 %d", len(m.searchHits))
+			if m.searchRunning {
+				hitInfo += "（搜索中）"
+			}
+			parts = append(parts, hitInfo)
+		}
 	}
 	if m.notice != "" {
 		parts = append(parts, m.notice)
@@ -744,7 +776,7 @@ func (m *Model) viewLog(out []string) []string {
 	case 2:
 		out[m.height-1] = cyanStyle.Render(" 跳到时间（14:00 或 2026-12-31 14:00:00）: ") + m.input + "▌"
 	default:
-		hint := " 空格 暂停/跟随  ↑↓ PgUp PgDn 翻页  G 最新  / 筛选  f 高亮  t 时间  c 清除  b 列表  ? 帮助  q 退出"
+		hint := " 空格 暂停/跟随  ↑↓ PgUp PgDn 翻页  G 最新  / 筛选  n/N 命中  f 高亮  t 时间  c 清除  b 列表  ? 帮助  q 退出"
 		out[m.height-1] = dimStyle.Render(truncateToWidth(hint, m.width))
 	}
 	return out
@@ -824,6 +856,7 @@ func (m *Model) viewHelp(out []string) []string {
 		"   G / End         跳到最新并恢复跟随",
 		"   /               筛选关键词：只显示同时包含这些词的行（类似 grep），not 排除",
 		"                   例：error and timeout not debug",
+		"   n / N           跳到下一个 / 上一个全文件命中，并显示命中序号与总数",
 		"   f               筛选模式（默认） ⇄ 高亮模式（显示全部行，命中词着色）",
 		"   c               清除筛选与高亮",
 		"   t               按时间跳转：14:00 或 2026-12-31 14:00:00",
@@ -884,11 +917,13 @@ func (m *Model) handleInputKey(ev keyEvent) {
 			if in == "" {
 				m.expr = nil
 				m.filterOnly = false
+				m.resetSearch()
 				m.setNotice("已清除筛选")
 			} else {
 				m.expr = ParseExpr(in)
 				m.filterOnly = true // 默认过滤：只显示匹配行（类似 grep）
 				m.setNotice("仅显示匹配行：" + in)
+				m.startSearch()
 			}
 			return
 		}
@@ -1052,6 +1087,98 @@ func (m *Model) pageStep() int {
 	return m.bodyHeight()
 }
 
+// resetSearch 取消并脱离当前搜索；旧扫描即使稍后退出，也无法再写入新搜索的状态。
+func (m *Model) resetSearch() {
+	if m.searchCancel != nil {
+		close(m.searchCancel)
+	}
+	m.searchKey = ""
+	m.searchHits = nil
+	m.searchHitIdx = 0
+	m.searchRunning = false
+	m.searchCancel = nil
+	m.searchHitCh = nil
+	m.searchDoneCh = nil
+}
+
+// startSearch 为当前表达式启动一次独立的全文件扫描。
+func (m *Model) startSearch() {
+	m.resetSearch()
+	if m.src == nil || m.expr.Empty() {
+		return
+	}
+	m.searchKey = m.expr.raw
+	m.searchHits = make([]int64, 0, 64)
+	m.searchCancel = make(chan struct{})
+	m.searchHitCh, m.searchDoneCh = scanFileMatches(m.src.path, m.expr, m.searchCancel)
+	m.searchRunning = true
+	m.setNotice("正在全文件搜索…")
+}
+
+// finishSearch 收完结果通道中已产出的命中，再标记扫描完成。
+func (m *Model) finishSearch() {
+	for {
+		select {
+		case off := <-m.searchHitCh:
+			m.searchHits = append(m.searchHits, off)
+		default:
+			m.searchRunning = false
+			m.searchCancel = nil
+			m.searchHitCh = nil
+			m.searchDoneCh = nil
+			return
+		}
+	}
+}
+
+// jumpSearchHit 跳到当前视口之后（或之前）的最近命中。
+func (m *Model) jumpSearchHit(next bool) {
+	if m.src == nil || m.expr.Empty() {
+		m.setNotice("请先按 / 输入关键词")
+		return
+	}
+	if m.searchKey != m.expr.raw || m.searchHits == nil {
+		m.startSearch()
+	}
+	if len(m.searchHits) == 0 {
+		if m.searchRunning {
+			m.setNotice("正在全文件搜索…")
+		} else {
+			m.setNotice("没有更多命中")
+		}
+		return
+	}
+
+	idx := -1
+	if next {
+		pos := sort.Search(len(m.searchHits), func(i int) bool { return m.searchHits[i] > m.topOff })
+		if pos < len(m.searchHits) {
+			idx = pos
+		}
+	} else {
+		pos := sort.Search(len(m.searchHits), func(i int) bool { return m.searchHits[i] >= m.topOff })
+		if pos > 0 {
+			idx = pos - 1
+		}
+	}
+	if idx < 0 {
+		m.setNotice("没有更多命中")
+		return
+	}
+
+	off := m.searchHits[idx]
+	m.src.loadFrom(off)
+	m.follow = false
+	m.topOff = off
+	m.unread = 0
+	m.searchHitIdx = idx + 1
+	if m.searchRunning {
+		m.setNotice(fmt.Sprintf("命中 %d/%d（搜索中）", m.searchHitIdx, len(m.searchHits)))
+	} else {
+		m.setNotice(fmt.Sprintf("命中 %d/%d", m.searchHitIdx, len(m.searchHits)))
+	}
+}
+
 func (m *Model) handleLogKey(ev keyEvent) bool {
 	switch ev.kind {
 	case keyWheelUp:
@@ -1088,6 +1215,10 @@ func (m *Model) handleLogKey(ev keyEvent) bool {
 			m.scroll(-1)
 		case 'j':
 			m.scroll(1)
+		case 'n':
+			m.jumpSearchHit(true)
+		case 'N':
+			m.jumpSearchHit(false)
 		case '/':
 			m.inputMode = 1
 			m.input = ""
@@ -1111,6 +1242,7 @@ func (m *Model) handleLogKey(ev keyEvent) bool {
 		case 'c':
 			m.expr = nil
 			m.filterOnly = false
+			m.resetSearch()
 			m.setNotice("已清除筛选")
 		case 'b':
 			m.backToList()
@@ -1122,6 +1254,7 @@ func (m *Model) handleLogKey(ev keyEvent) bool {
 }
 
 func (m *Model) openEntry(e *Entry) {
+	m.resetSearch()
 	if m.src != nil {
 		m.src.Close()
 	}
@@ -1140,6 +1273,7 @@ func (m *Model) openEntry(e *Entry) {
 }
 
 func (m *Model) backToList() {
+	m.resetSearch()
 	if m.src != nil {
 		m.src.Close()
 		m.src = nil

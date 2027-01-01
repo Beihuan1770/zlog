@@ -10,7 +10,7 @@ import (
 )
 
 // version 是版本号唯一来源（发布时更新此处）。
-var version = "v0.1.1"
+var version = "v0.1.2"
 
 // options 是命令行参数：选项可出现在名称前后任意位置。
 type options struct {
@@ -18,6 +18,7 @@ type options struct {
 	version bool
 	help    bool
 	once    bool
+	follow  bool
 	lines   int
 	grep    string
 	at      string
@@ -30,15 +31,22 @@ func usage() {
 用法：
   zlog [选项] [日志名称或路径]        启动界面（不给名称则进入日志列表）
   zlog --once [选项] 名称            输出纯文本快照（测试/脚本用）
+  zlog --follow [选项] 名称          持续输出新增日志（类似 tail -f）
 
 选项：
   -c, --config <路径>   配置文件路径（默认 ~/.config/zlog/config.yaml 或 /etc/zlog/config.yaml）
       --once            输出一段纯文本后退出（无需交互终端）
-      --lines <N>       配合 --once：输出行数（默认 24）
-      --grep <表达式>   配合 --once：关键词表达式，如 "error and timeout not debug"
-      --at <时间>       配合 --once：从这个时间点开始，如 14:00 或 "2026-12-31 14:00:00"
+      --follow          持续输出新增日志（无需交互终端，可进管道）
+      --lines <N>       配合 --once/--follow：初始输出行数（默认 24）
+      --grep <表达式>   配合 --once/--follow：关键词表达式，如 "error and timeout not debug"
+      --at <时间>       配合 --once/--follow：从这个时间点开始，如 14:00 或 "2026-12-31 14:00:00"
       --version         显示版本号
   -h, --help            显示帮助
+
+示例：
+  zlog --once 飞控服务 --lines 20 | grep error
+  zlog --follow 飞控服务 --lines 50 --grep "error not debug"
+  zlog --follow 飞控服务 --at "2026-12-31 14:00:00"
 `, version)
 }
 
@@ -75,6 +83,8 @@ func parseArgs(args []string) (*options, error) {
 			o.cfgPath = v
 		case "once":
 			o.once = true
+		case "follow":
+			o.follow = true
 		case "lines":
 			v, err := val()
 			if err != nil {
@@ -106,6 +116,9 @@ func parseArgs(args []string) (*options, error) {
 		}
 	}
 	o.target = strings.TrimSpace(strings.Join(pos, " "))
+	if o.once && o.follow {
+		return nil, fmt.Errorf("--once 与 --follow 不能同时使用")
+	}
 	return o, nil
 }
 
@@ -133,13 +146,17 @@ func main() {
 	entries := expandEntries(cfg)
 	target := opts.target
 
-	if opts.once {
+	if opts.once || opts.follow {
 		entry, err := resolveEntry(entries, target, true)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
-		printOnce(cfg, *entry, opts.lines, opts.grep, opts.at)
+		if opts.follow {
+			printFollow(cfg, *entry, opts.lines, opts.grep, opts.at)
+		} else {
+			printOnce(cfg, *entry, opts.lines, opts.grep, opts.at)
+		}
 		return
 	}
 
@@ -234,7 +251,7 @@ func entryNames(entries []Entry, idx []int) string {
 	return strings.Join(names, "、")
 }
 
-// printOnce 输出纯文本快照：末尾若干行 / 关键词过滤 / 从指定时间开始。
+// printOnce 输出纯文本快照：装饰信息走 stderr，stdout 只保留日志正文。
 func printOnce(cfg *Config, e Entry, n int, grep, at string) {
 	s := OpenSource(e.Path, cfg)
 	defer s.Close()
@@ -246,12 +263,12 @@ func printOnce(cfg *Config, e Entry, n int, grep, at string) {
 		n = 24
 	}
 	expr := ParseExpr(grep)
-	fmt.Printf("名称: %s\n路径: %s\n大小: %d 字节\n", e.Name, e.Path, s.fileSize)
+	fmt.Fprintf(os.Stderr, "名称: %s\n路径: %s\n大小: %d 字节\n", e.Name, e.Path, s.fileSize)
 	if !expr.Empty() {
-		fmt.Printf("关键词: %s\n", expr.raw)
+		fmt.Fprintf(os.Stderr, "关键词: %s\n", expr.raw)
 	}
-	var out []string
-	if strings.TrimSpace(at) != "" {
+	fromStart := strings.TrimSpace(at) != ""
+	if fromStart {
 		t, ok := parseTimeInput(at, time.Now())
 		if !ok {
 			fmt.Fprintf(os.Stderr, "时间格式无法识别：%s\n", at)
@@ -263,27 +280,81 @@ func printOnce(cfg *Config, e Entry, n int, grep, at string) {
 			os.Exit(1)
 		}
 		s.loadFrom(off)
-		fmt.Printf("起始时间: %s（文件偏移 %d）\n", t.Format("2006-01-02 15:04:05"), off)
-		for _, l := range s.ring {
-			if expr.Empty() || expr.Match(l.text) {
-				out = append(out, l.text)
-				if len(out) >= n {
-					break
-				}
-			}
-		}
-	} else {
-		for _, l := range s.ring {
-			if expr.Empty() || expr.Match(l.text) {
-				out = append(out, l.text)
-			}
-		}
-		if len(out) > n {
-			out = out[len(out)-n:]
-		}
+		fmt.Fprintf(os.Stderr, "起始时间: %s（文件偏移 %d）\n", t.Format("2006-01-02 15:04:05"), off)
+	} else if strings.TrimSpace(grep) != "" {
+		fmt.Fprintf(os.Stderr, "注意：仅在最近 %d 行缓冲内筛选（非全文件）\n", len(s.ring))
 	}
-	fmt.Printf("----- 输出 %d 行 -----\n", len(out))
+	out := selectLines(s.ring, expr, n, fromStart)
+	fmt.Fprintf(os.Stderr, "----- 输出 %d 行 -----\n", len(out))
 	for _, l := range out {
 		fmt.Println(l)
+	}
+}
+
+// selectLines 选取匹配行：时间跳转从前往后取，尾部快照保留最后 N 行。
+func selectLines(ring []Line, expr *Expr, n int, fromStart bool) []string {
+	var out []string
+	for _, l := range ring {
+		if !expr.Empty() && !expr.Match(l.text) {
+			continue
+		}
+		out = append(out, l.text)
+		if fromStart && len(out) >= n {
+			break
+		}
+	}
+	if !fromStart && len(out) > n {
+		out = out[len(out)-n:]
+	}
+	return out
+}
+
+// printFollow 先输出初始匹配行，再每 500 毫秒输出新增匹配行。
+func printFollow(cfg *Config, e Entry, n int, grep, at string) {
+	s := OpenSource(e.Path, cfg)
+	defer s.Close()
+	if !s.exists {
+		fmt.Fprintf(os.Stderr, "无法打开日志：%s\n", e.Path)
+		os.Exit(1)
+	}
+	if n <= 0 {
+		n = 24
+	}
+	expr := ParseExpr(grep)
+	fromStart := strings.TrimSpace(at) != ""
+	if fromStart {
+		t, ok := parseTimeInput(at, time.Now())
+		if !ok {
+			fmt.Fprintf(os.Stderr, "时间格式无法识别：%s\n", at)
+			os.Exit(1)
+		}
+		off, ok := s.findTime(t)
+		if !ok {
+			fmt.Fprintf(os.Stderr, "该时间之后没有日志：%s\n", at)
+			os.Exit(1)
+		}
+		s.loadFrom(off)
+	}
+	for _, l := range selectLines(s.ring, expr, n, fromStart) {
+		fmt.Println(l)
+	}
+
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for range ticker.C {
+		added, reloaded := s.poll()
+		if reloaded {
+			fmt.Fprintln(os.Stderr, "日志已轮转/重载，继续跟随")
+			continue
+		}
+		if added <= 0 {
+			continue
+		}
+		for _, l := range s.ring[len(s.ring)-added:] {
+			if expr.Empty() || expr.Match(l.text) {
+				fmt.Println(l.text)
+			}
+		}
+		s.trimHead()
 	}
 }
