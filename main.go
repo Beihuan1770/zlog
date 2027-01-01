@@ -10,7 +10,7 @@ import (
 )
 
 // version 是版本号唯一来源（发布时更新此处）。
-var version = "v0.1.0"
+var version = "v0.1.1"
 
 // options 是命令行参数：选项可出现在名称前后任意位置。
 type options struct {

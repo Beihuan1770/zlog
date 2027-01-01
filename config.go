@@ -26,10 +26,11 @@ type Config struct {
 	ReadChunkKB    int      `yaml:"read_chunk_kb"`
 }
 
-// Entry 是一个可查看的日志项。
+// Entry 是一个可查看的日志项。Group 是它所属配置项的目录，用于列表页分组显示。
 type Entry struct {
 	Name   string
 	Path   string
+	Group  string
 	Size   int64
 	Mod    time.Time
 	Exists bool
@@ -108,7 +109,7 @@ func loadConfig(explicit string) (*Config, string, error) {
 func expandEntries(cfg *Config) []Entry {
 	var out []Entry
 	seen := map[string]bool{}
-	add := func(name, path string) {
+	add := func(group, name, path string) {
 		abs := filepath.Clean(path)
 		if !filepath.IsAbs(abs) || seen[abs] {
 			return
@@ -117,18 +118,19 @@ func expandEntries(cfg *Config) []Entry {
 		if name == "" {
 			name = filepath.Base(abs)
 		}
-		out = append(out, Entry{Name: name, Path: abs})
+		out = append(out, Entry{Name: name, Path: abs, Group: group})
 	}
 	for _, r := range cfg.Logs {
 		if p := strings.TrimSpace(r.Path); p != "" {
-			add(strings.TrimSpace(r.Name), p)
+			add(filepath.Dir(filepath.Clean(p)), strings.TrimSpace(r.Name), p)
 		}
 		if g := strings.TrimSpace(r.Glob); g != "" {
+			group := filepath.Dir(filepath.Clean(g))
 			matches, _ := filepath.Glob(g)
 			sort.Strings(matches)
 			for _, mp := range matches {
 				if fi, err := os.Stat(mp); err == nil && !fi.IsDir() {
-					add("", mp)
+					add(group, "", mp)
 				}
 			}
 		}

@@ -360,6 +360,35 @@ func (m *Model) listVisible() []int {
 	return out
 }
 
+// listDisplayRow 是列表页的一个显示行：日志条目、目录标题或组间空行。
+type listDisplayRow struct {
+	kind    int // 0 日志条目 / 1 目录标题 / 2 组间空行
+	itemPos int // 日志条目在可见 items 中的位置（选择索引用）
+	entry   int // 日志条目在 m.entries 中的索引
+	header  string
+}
+
+// buildListRows 按配置项目录把可见日志分组成树：目录标题 + 缩进条目，组与组之间空一行。
+// 展开顺序即配置顺序，同一配置项的日志连续，按 Group 是否变化切分组。
+func (m *Model) buildListRows(items []int) []listDisplayRow {
+	var rows []listDisplayRow
+	lastGroup := ""
+	started := false
+	for pos, idx := range items {
+		g := m.entries[idx].Group
+		if !started || g != lastGroup {
+			if started {
+				rows = append(rows, listDisplayRow{kind: 2})
+			}
+			rows = append(rows, listDisplayRow{kind: 1, header: g})
+			lastGroup = g
+			started = true
+		}
+		rows = append(rows, listDisplayRow{kind: 0, itemPos: pos, entry: idx})
+	}
+	return rows
+}
+
 func (m *Model) viewList(out []string) []string {
 	items := m.listVisible()
 	if m.sel >= len(items) {
@@ -371,22 +400,36 @@ func (m *Model) viewList(out []string) []string {
 	out[0] = titleStyle.Render(" zlog · 日志列表 ") + dimStyle.Render(fmt.Sprintf(" 共 %d 个日志 ", len(items)))
 	nameW := m.listNameWidth(items)
 	if m.height > 2 {
-		out[1] = dimStyle.Render("   " + fitWidth("名称", nameW) + " " + fitRight("大小", 8) + " " + fitWidth("修改时间", 16) + " 路径")
+		out[1] = dimStyle.Render("     " + fitWidth("名称", nameW) + " " + fitRight("大小", 8) + " " + fitWidth("修改时间", 16) + " 路径")
+	}
+	rows := m.buildListRows(items)
+	selRow := 0
+	for i, r := range rows {
+		if r.kind == 0 && r.itemPos == m.sel {
+			selRow = i
+			break
+		}
 	}
 	capRows := m.height - 3
 	if capRows < 1 {
 		capRows = 1
 	}
 	start := 0
-	if m.sel >= capRows {
-		start = m.sel - capRows + 1
+	if selRow >= capRows {
+		start = selRow - capRows + 1
 	}
 	for k := 0; k < capRows; k++ {
 		idx := start + k
-		if idx >= len(items) || 2+k >= m.height-1 {
+		if idx >= len(rows) || 2+k >= m.height-1 {
 			break
 		}
-		out[2+k] = m.listRow(m.entries[items[idx]], idx == m.sel, nameW)
+		r := rows[idx]
+		switch r.kind {
+		case 0:
+			out[2+k] = m.listRow(m.entries[r.entry], r.itemPos == m.sel, nameW)
+		case 1:
+			out[2+k] = cyanStyle.Bold(true).Render(truncateToWidth(" "+r.header, m.width))
+		}
 	}
 	switch {
 	case m.listSearching:
@@ -412,8 +455,9 @@ func (m *Model) listNameWidth(items []int) int {
 		nameW = maxName
 	}
 	// 名称列最多占 45%；若因此挤压路径列到 12 列以下，则再压缩名称列
-	if rest := m.width - (2 + nameW + 1 + sizeW + 1 + timeW + 1); rest < 12 {
-		if nw := m.width - (2 + 1 + sizeW + 1 + timeW + 1 + 12); nw > 8 {
+	// （条目行前缀为 2 格树形缩进 + 2 格选中标记，共 4 列）
+	if rest := m.width - (4 + nameW + 1 + sizeW + 1 + timeW + 1); rest < 12 {
+		if nw := m.width - (4 + 1 + sizeW + 1 + timeW + 1 + 12); nw > 8 {
 			nameW = nw
 		} else {
 			nameW = 8
@@ -427,11 +471,11 @@ func (m *Model) listNameWidth(items []int) int {
 
 func (m *Model) listRow(e Entry, selected bool, nameW int) string {
 	const sizeW, timeW = 8, 16
-	mark := "  "
+	mark := "    "
 	if selected {
-		mark = "> "
+		mark = "  > "
 	}
-	rest := m.width - (2 + nameW + 1 + sizeW + 1 + timeW + 1)
+	rest := m.width - (4 + nameW + 1 + sizeW + 1 + timeW + 1)
 	if rest < 8 {
 		rest = 8
 	}
