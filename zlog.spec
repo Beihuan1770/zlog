@@ -5,7 +5,7 @@ Version:        0.1.4
 Release:        1
 Summary:        中文终端日志查看工具
 
-License:        Proprietary
+License:        Apache-2.0
 URL:            https://github.com/Beihuan1770/zlog
 Source0:        zlog-linux-amd64
 Source1:        config.example.yaml

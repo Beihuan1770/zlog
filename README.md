@@ -1,28 +1,28 @@
 # zlog
 
-中文终端日志查看工具：配置文件登记日志路径（通配符自动发现），启动选日志；实时跟随、暂停翻页、时间跳转、关键词筛选（and 包含 / not 排除）、鼠标滚轮；长行自动折行；大日志分块读取不占内存。
+中文终端日志查看工具：配置文件登记日志路径（通配符自动发现，列表按目录分组），启动选日志；实时跟随、暂停翻页、时间跳转、关键词筛选（and 包含 / not 排除）与全文件命中跳转（n/N）、多行堆栈聚合、鼠标滚轮；长行自动折行；大日志分块读取不占内存；支持 `--follow` 流式输出接管道。
 
 ## 安装
 
 **RPM 系（BCLinux / openEuler / CentOS）**
 
 ```bash
-wget https://github.com/Beihuan1770/zlog/releases/download/v0.1.0/zlog-0.1.0-1.x86_64.rpm
-rpm -ivh zlog-0.1.0-1.x86_64.rpm
+wget https://github.com/Beihuan1770/zlog/raw/v0.1.4/zlog-0.1.4-1.x86_64.rpm
+rpm -ivh zlog-0.1.4-1.x86_64.rpm
 ```
 
 **Debian 系（Ubuntu / Debian）**
 
 ```bash
-wget https://github.com/Beihuan1770/zlog/releases/download/v0.1.0/zlog_0.1.0-1_amd64.deb
-apt install ./zlog_0.1.0-1_amd64.deb
+wget https://github.com/Beihuan1770/zlog/raw/v0.1.4/zlog_0.1.4-1_amd64.deb
+apt install ./zlog_0.1.4-1_amd64.deb
 ```
 
 非 root 用户请在命令前加 `sudo`。
 
 ## 升级 / 卸载
 
-直接覆盖升级，无需先卸载：`rpm -Uvh 新包` / `apt install ./新包.deb`。
+直接覆盖升级，无需先卸载（用 `rpm -Uvh` 或 `apt install` 装新包即可）：
 
 ```bash
 rpm -e zlog        # RPM 系卸载

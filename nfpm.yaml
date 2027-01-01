@@ -7,7 +7,7 @@ section: utils
 priority: optional
 maintainer: "zlog <root@localhost>"
 vendor: "zlog"
-license: "Proprietary"
+license: "Apache-2.0"
 description: |
   zlog —— 中文终端日志查看工具。
   配置文件登记日志绝对路径，启动选日志；实时跟随、暂停翻页、
