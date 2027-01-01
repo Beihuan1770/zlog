@@ -10,7 +10,7 @@ import (
 )
 
 // version 是版本号唯一来源（发布时更新此处）。
-var version = "v0.1.3"
+var version = "v0.1.4"
 
 // options 是命令行参数：选项可出现在名称前后任意位置。
 type options struct {
@@ -274,9 +274,9 @@ func printOnce(cfg *Config, e Entry, n int, grep, at string) {
 			fmt.Fprintf(os.Stderr, "时间格式无法识别：%s\n", at)
 			os.Exit(1)
 		}
-		off, ok := s.findTime(t)
-		if !ok {
-			fmt.Fprintf(os.Stderr, "该时间之后没有日志：%s\n", at)
+		off, msg := s.findTimeOrMsg(t)
+		if msg != "" {
+			fmt.Fprintln(os.Stderr, msg)
 			os.Exit(1)
 		}
 		s.loadFrom(off)
@@ -328,9 +328,9 @@ func printFollow(cfg *Config, e Entry, n int, grep, at string) {
 			fmt.Fprintf(os.Stderr, "时间格式无法识别：%s\n", at)
 			os.Exit(1)
 		}
-		off, ok := s.findTime(t)
-		if !ok {
-			fmt.Fprintf(os.Stderr, "该时间之后没有日志：%s\n", at)
+		off, msg := s.findTimeOrMsg(t)
+		if msg != "" {
+			fmt.Fprintln(os.Stderr, msg)
 			os.Exit(1)
 		}
 		s.loadFrom(off)

@@ -29,10 +29,14 @@ func parseLineTime(line, custom string, modTime time.Time) (time.Time, bool) {
 	if len(line) == 0 {
 		return time.Time{}, false
 	}
-	if custom != "" {
-		if !isDigit(line[0]) {
-			return time.Time{}, false
+	// 兼容时间戳被方括号包裹的常见格式：[2027-01-01 22:00:00] ERROR ...
+	if line[0] == '[' {
+		if end := strings.IndexByte(line, ']'); end > 1 {
+			return parseLineTime(line[1:end], custom, modTime)
 		}
+		return time.Time{}, false
+	}
+	if custom != "" {
 		return tryLayout(line, custom)
 	}
 	if isDigit(line[0]) {
@@ -344,6 +348,25 @@ func (s *LogSource) findTime(target time.Time) (int64, bool) {
 		return 0, false
 	}
 	return ans, true
+}
+
+// findTimeOrMsg 按时间定位；失败时返回可直接展示的中文原因（区分「格式不支持」与「超出范围」）。
+func (s *LogSource) findTimeOrMsg(target time.Time) (int64, string) {
+	off, ok := s.findTime(target)
+	if ok {
+		return off, ""
+	}
+	if s.f == nil {
+		return 0, "无法打开日志文件进行时间定位"
+	}
+	fi, err := s.f.Stat()
+	if err != nil {
+		return 0, "读取日志状态失败：" + err.Error()
+	}
+	if _, _, ok := lineTimeAt(s.f, fi.Size(), 0, s.timeFmt, fi.ModTime()); !ok {
+		return 0, "无法识别行首时间格式，可在配置里用 time_format 指定（如 \"2006-01-02 15:04:05\"）"
+	}
+	return 0, "该时间之后没有日志：" + target.Format("01-02 15:04:05")
 }
 
 // parseTimeInput 解析用户输入的跳转时间：支持只写时分秒（按今天）或完整日期时间。

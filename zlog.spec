@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           zlog
-Version:        0.1.3
+Version:        0.1.4
 Release:        1
 Summary:        中文终端日志查看工具
 
@@ -36,6 +36,10 @@ install -Dm0644 %{SOURCE2} %{buildroot}%{_docdir}/zlog/README.md
 %{_docdir}/zlog/README.md
 
 %changelog
+* Fri Jan 01 2027 zlog <root@localhost> - 0.1.4-1
+- 修复方括号时间戳（[2027-01-01 22:00:00]）无法按时间跳转的问题
+- 时间跳转失败提示区分「时间格式不支持」与「该时间之后没有日志」
+
 * Fri Jan 01 2027 zlog <root@localhost> - 0.1.3-1
 - 多行堆栈聚合：配置 multiline 开启后，非时间戳开头的续行并入上一条逻辑记录
 - 列表页每 2 秒自动发现新日志文件；R 键热重载配置

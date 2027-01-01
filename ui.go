@@ -1123,9 +1123,9 @@ func (m *Model) handleInputKey(ev keyEvent) {
 			m.setNotice("时间格式无法识别：" + in)
 			return
 		}
-		off, ok := m.src.findTime(t)
-		if !ok {
-			m.setNotice("该时间之后没有日志：" + t.Format("01-02 15:04:05"))
+		off, msg := m.src.findTimeOrMsg(t)
+		if msg != "" {
+			m.setNotice(msg)
 			return
 		}
 		m.src.loadFrom(off)
