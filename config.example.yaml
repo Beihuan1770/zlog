@@ -9,7 +9,20 @@ logs:
   # - name: nginx错误
   #   path: /var/log/nginx/error.log
 
+  # 单条日志可单独覆盖全局 multiline 开关（path 项与 glob 项都支持）
+  # - name: 飞控服务
+  #   path: /data/projects/drone/service.log
+  #   multiline: true
+  # - glob: /data/projects/other_logs/*.log
+  #   multiline: false
+
 # 可选：行首时间戳格式（默认自动识别）
 # time_format: "2006-01-02 15:04:05.000"
+
+# 可选：多行日志（堆栈聚合）全局开关，默认 false，缺省不改变现有行为。
+# 开启后，行首解析不出时间戳的行（Java 堆栈、Python traceback 等）视为上一条记录的续行，
+# 并入上一条逻辑记录，整条记录一起参与筛选、高亮、折行与翻页。
+# multiline: true
+
 max_buffer_lines: 5000
 read_chunk_kb: 256

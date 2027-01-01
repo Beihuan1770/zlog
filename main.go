@@ -10,7 +10,7 @@ import (
 )
 
 // version 是版本号唯一来源（发布时更新此处）。
-var version = "v0.1.2"
+var version = "v0.1.3"
 
 // options 是命令行参数：选项可出现在名称前后任意位置。
 type options struct {
@@ -138,7 +138,7 @@ func main() {
 		return
 	}
 
-	cfg, _, err := loadConfig(opts.cfgPath)
+	cfg, cfgPath, err := loadConfig(opts.cfgPath)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "配置错误：", err)
 		os.Exit(1)
@@ -174,7 +174,7 @@ func main() {
 		}
 		entry = e
 	}
-	m := NewModel(cfg, entries)
+	m := NewModel(cfg, entries, cfgPath)
 	if entry != nil {
 		m.openEntry(entry)
 	}
@@ -253,7 +253,7 @@ func entryNames(entries []Entry, idx []int) string {
 
 // printOnce 输出纯文本快照：装饰信息走 stderr，stdout 只保留日志正文。
 func printOnce(cfg *Config, e Entry, n int, grep, at string) {
-	s := OpenSource(e.Path, cfg)
+	s := OpenSource(e.Path, cfg, e.Multiline)
 	defer s.Close()
 	if !s.exists {
 		fmt.Fprintf(os.Stderr, "无法打开日志：%s\n", e.Path)
@@ -311,7 +311,7 @@ func selectLines(ring []Line, expr *Expr, n int, fromStart bool) []string {
 
 // printFollow 先输出初始匹配行，再每 500 毫秒输出新增匹配行。
 func printFollow(cfg *Config, e Entry, n int, grep, at string) {
-	s := OpenSource(e.Path, cfg)
+	s := OpenSource(e.Path, cfg, e.Multiline)
 	defer s.Close()
 	if !s.exists {
 		fmt.Fprintf(os.Stderr, "无法打开日志：%s\n", e.Path)
@@ -342,17 +342,15 @@ func printFollow(cfg *Config, e Entry, n int, grep, at string) {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 	for range ticker.C {
-		added, reloaded := s.poll()
+		_, reloaded, fresh := s.poll()
 		if reloaded {
 			fmt.Fprintln(os.Stderr, "日志已轮转/重载，继续跟随")
 			continue
 		}
-		if added <= 0 {
-			continue
-		}
-		for _, l := range s.ring[len(s.ring)-added:] {
-			if expr.Empty() || expr.Match(l.text) {
-				fmt.Println(l.text)
+		// 按新增物理行输出（等同 tail -f | grep），不依赖逻辑行合并后的下标，避免重复输出整条记录
+		for _, text := range fresh {
+			if expr.Empty() || expr.Match(text) {
+				fmt.Println(text)
 			}
 		}
 		s.trimHead()

@@ -52,6 +52,11 @@ type Model struct {
 	cfg     *Config
 	entries []Entry
 
+	// cfgPath 是实际命中的配置文件路径（空串表示按默认路径查找）；
+	// lastScan 是上次重新扫描日志清单的时间
+	cfgPath  string
+	lastScan time.Time
+
 	width, height int
 
 	// 列表页状态
@@ -72,6 +77,7 @@ type Model struct {
 	searchKey     string
 	searchHits    []int64
 	searchHitIdx  int
+	searchCurOff  int64 // 当前定位到的命中行偏移（-1 表示尚未定位）
 	searchRunning bool
 	searchCancel  chan struct{}
 	searchHitCh   <-chan int64
@@ -97,8 +103,8 @@ type Model struct {
 	lastPageLogs int
 }
 
-func NewModel(cfg *Config, entries []Entry) *Model {
-	m := &Model{cfg: cfg, entries: entries, width: 100, height: 30, follow: true}
+func NewModel(cfg *Config, entries []Entry, cfgPath string) *Model {
+	m := &Model{cfg: cfg, cfgPath: cfgPath, entries: entries, width: 100, height: 30, follow: true, lastScan: time.Now()}
 	m.refreshEntries()
 	return m
 }
@@ -115,6 +121,124 @@ func (m *Model) refreshEntries() {
 			m.entries[i].Exists = false
 		}
 	}
+}
+
+// scanInterval 是列表页重新展开配置（自动发现新日志文件）的间隔。
+const scanInterval = 2 * time.Second
+
+// selectedPath 返回当前选中条目（按列表页可见项）的路径；没有合法选中项时返回空串。
+func (m *Model) selectedPath() string {
+	items := m.listVisible()
+	if m.sel < 0 || m.sel >= len(items) {
+		return ""
+	}
+	return m.entries[items[m.sel]].Path
+}
+
+// restoreSel 在条目清单变化后按路径恢复选中项；匹配不到则把 m.sel 夹到合法范围。
+func (m *Model) restoreSel(path string) {
+	items := m.listVisible()
+	if path != "" {
+		for pos, idx := range items {
+			if m.entries[idx].Path == path {
+				m.sel = pos
+				return
+			}
+		}
+	}
+	if m.sel >= len(items) {
+		m.sel = len(items) - 1
+	}
+	if m.sel < 0 {
+		m.sel = 0
+	}
+}
+
+// rescanEntries 重新展开配置并与现有清单按 Path 做 diff：
+// 已有的保留（顺序不变）、新增的追加、消失的移除，并刷新大小/修改时间。
+// 返回新增条数、减少条数，以及是否有元数据变化（用于决定是否重绘）。
+func (m *Model) rescanEntries() (added, removed int, metaChanged bool) {
+	fresh := expandEntries(m.cfg)
+	want := make(map[string]bool, len(fresh))
+	for _, e := range fresh {
+		want[e.Path] = true
+	}
+	old := m.entries
+	prev := make(map[string]Entry, len(old))
+	for _, e := range old {
+		prev[e.Path] = e
+	}
+	next := make([]Entry, 0, len(fresh))
+	seen := make(map[string]bool, len(fresh))
+	for _, e := range old {
+		if !want[e.Path] {
+			removed++
+			continue
+		}
+		if seen[e.Path] {
+			continue
+		}
+		seen[e.Path] = true
+		next = append(next, e)
+	}
+	for _, e := range fresh {
+		if seen[e.Path] {
+			continue
+		}
+		seen[e.Path] = true
+		next = append(next, e)
+		added++
+	}
+	m.entries = next
+	m.refreshEntries()
+	for _, e := range m.entries {
+		if p, ok := prev[e.Path]; ok && (p.Size != e.Size || p.Exists != e.Exists || !p.Mod.Equal(e.Mod)) {
+			metaChanged = true
+			break
+		}
+	}
+	return added, removed, metaChanged
+}
+
+// reloadConfig 重新读取配置文件并重建日志清单（R 键）。
+// 失败时保持现状；成功时更新配置与清单，保留选中项与搜索词。
+// 正在查看的日志若仍在新配置中，则保留查看页不重新打开（新配置在重新打开日志后生效）；
+// 若已不在配置中，则关闭数据源并退回列表页。
+func (m *Model) reloadConfig() {
+	cfg, _, err := loadConfig(m.cfgPath)
+	if err != nil {
+		m.setNotice("配置错误：" + err.Error())
+		return
+	}
+	selPath := m.selectedPath()
+	search, searching := m.listSearch, m.listSearching
+	curPath := ""
+	if m.cur != nil {
+		curPath = m.cur.Path
+	}
+
+	m.cfg = cfg
+	m.entries = expandEntries(cfg)
+	m.refreshEntries()
+	m.lastScan = time.Now()
+	m.restoreSel(selPath)
+
+	if m.src != nil && curPath != "" {
+		for i := range m.entries {
+			if m.entries[i].Path == curPath {
+				m.cur = &m.entries[i]
+				m.setNotice(fmt.Sprintf("配置已重载，共 %d 个日志；新配置将在重新打开日志后生效", len(m.entries)))
+				return
+			}
+		}
+		// 当前日志已不在配置中：退回列表页（关闭数据源）
+		m.backToList()
+		m.listSearch, m.listSearching = search, searching
+		m.restoreSel(selPath)
+		m.setNotice(fmt.Sprintf("配置已重载，共 %d 个日志；当前日志已不在配置中，已返回列表", len(m.entries)))
+		return
+	}
+	m.setNotice(fmt.Sprintf("配置已重载，共 %d 个日志", len(m.entries)))
 }
 
 func (m *Model) resize(w, h int) {
@@ -326,13 +450,35 @@ func (m *Model) tick() bool {
 		changed = true
 	}
 	if m.src == nil {
+		// 列表页：定时重新展开配置，自动发现新产生的日志文件
+		if time.Since(m.lastScan) < scanInterval {
+			return changed
+		}
+		m.lastScan = time.Now()
+		selPath := m.selectedPath()
+		added, removed, metaChanged := m.rescanEntries()
+		m.restoreSel(selPath)
+		switch {
+		case added > 0 && removed > 0:
+			m.setNotice(fmt.Sprintf("新发现 %d 个日志，减少 %d 个", added, removed))
+			return true
+		case added > 0:
+			m.setNotice(fmt.Sprintf("新发现 %d 个日志", added))
+			return true
+		case removed > 0:
+			m.setNotice(fmt.Sprintf("减少 %d 个日志", removed))
+			return true
+		}
+		if metaChanged {
+			changed = true
+		}
 		return changed
 	}
 	// 暂停期间缓冲到硬上限后不再追加，避免内存无限增长
 	if !m.follow && len(m.src.ring) >= 2*m.src.maxLines {
 		return changed
 	}
-	added, reloaded := m.src.poll()
+	added, reloaded, _ := m.src.poll()
 	if reloaded {
 		m.unread = 0
 		if m.follow {
@@ -455,10 +601,13 @@ func (m *Model) viewList(out []string) []string {
 	switch {
 	case m.listSearching:
 		out[m.height-1] = cyanStyle.Render(" 搜索: ") + m.listSearch + "▌"
+	case m.notice != "":
+		// 列表页也显示提示（新发现日志、配置已重载、配置错误等），否则用户看不到
+		out[m.height-1] = cyanStyle.Render(truncateToWidth(" "+m.notice, m.width))
 	case m.listSearch != "":
-		out[m.height-1] = dimStyle.Render(truncateToWidth(" 搜索: "+m.listSearch+"   Esc 清除  ↑↓ 选择  Enter 查看", m.width))
+		out[m.height-1] = dimStyle.Render(truncateToWidth(" 搜索: "+m.listSearch+"   Esc 清除  ↑↓ 选择  Enter 查看  R 重载配置", m.width))
 	default:
-		out[m.height-1] = dimStyle.Render(truncateToWidth(" ↑↓ 选择  Enter 查看  / 搜索  q 退出", m.width))
+		out[m.height-1] = dimStyle.Render(truncateToWidth(" ↑↓ 选择  Enter 查看  / 搜索  R 重载配置  q 退出", m.width))
 	}
 	return out
 }
@@ -588,16 +737,37 @@ func (m *Model) rowText(vis []int, i int) string {
 }
 
 // wrappedHeight 估算一条日志折行后占的屏幕行数。
+// text 含 "\n" 时按段求和：首段可用宽度为 width，续行段要留 2 格缩进，可用宽度为 width-2。
 func (m *Model) wrappedHeight(text string) int {
 	if m.width <= 0 {
 		return 1
 	}
-	w := runewidth.StringWidth(text)
-	n := (w + m.width - 1) / m.width
-	if n < 1 {
-		n = 1
+	total := 0
+	rest := text
+	segIdx := 0
+	for {
+		seg := rest
+		nl := strings.IndexByte(rest, '\n')
+		if nl >= 0 {
+			seg = rest[:nl]
+		}
+		avail := m.width
+		if segIdx > 0 && avail > 3 {
+			avail -= 2
+		}
+		w := runewidth.StringWidth(seg)
+		n := (w + avail - 1) / avail
+		if n < 1 {
+			n = 1
+		}
+		total += n
+		if nl < 0 {
+			break
+		}
+		rest = rest[nl+1:]
+		segIdx++
 	}
-	return n
+	return total
 }
 
 // followStart 返回让「最后一条日志刚好显示在屏幕内」的起始日志行索引：
@@ -776,13 +946,14 @@ func (m *Model) viewLog(out []string) []string {
 	case 2:
 		out[m.height-1] = cyanStyle.Render(" 跳到时间（14:00 或 2026-12-31 14:00:00）: ") + m.input + "▌"
 	default:
-		hint := " 空格 暂停/跟随  ↑↓ PgUp PgDn 翻页  G 最新  / 筛选  n/N 命中  f 高亮  t 时间  c 清除  b 列表  ? 帮助  q 退出"
+		hint := " 空格 暂停/跟随  ↑↓ PgUp PgDn 翻页  G 最新  / 筛选  n/N 命中  f 高亮  t 时间  c 清除  b 列表  R 重载配置  ? 帮助  q 退出"
 		out[m.height-1] = dimStyle.Render(truncateToWidth(hint, m.width))
 	}
 	return out
 }
 
 // renderWrappedLine 把一条日志渲染为若干屏幕行（超宽自动折行，不截断）。
+// text 内含 "\n"（多行日志的续行）时按段折行，续行段带 2 格缩进前缀。
 func (m *Model) renderWrappedLine(text string, width int) []string {
 	base := levelStyle(text)
 	var hits []hit
@@ -793,6 +964,9 @@ func (m *Model) renderWrappedLine(text string, width int) []string {
 }
 
 // renderWrapped 按基础色与关键词命中区间渲染文本，并按 width 显示列折成多段。
+// text 内含 "\n" 时按段处理：遇到 "\n" 强制换行，其后的续行段每行加 2 格缩进前缀、
+// 可用宽度相应减 2（宽度不足 3 列时不缩进，避免把内容挤出屏幕宽度）。
+// hits 是整条 text 的字节区间，跨 "\n" 仍然按字节索引着色。
 func renderWrapped(text string, base style, hits []hit, width int) []string {
 	if width <= 0 {
 		return []string{""}
@@ -803,6 +977,8 @@ func renderWrapped(text string, base style, hits []hit, width int) []string {
 	var segStyle style
 	hasStyle := false
 	var segBuf strings.Builder
+	indent := "" // 当前段的缩进前缀（首段为空，续行段为 2 格）
+	avail := width
 	flushSeg := func() {
 		if segBuf.Len() == 0 {
 			return
@@ -812,16 +988,25 @@ func renderWrapped(text string, base style, hits []hit, width int) []string {
 	}
 	endLine := func() {
 		flushSeg()
-		lines = append(lines, cur.String())
+		lines = append(lines, indent+cur.String())
 		cur.Reset()
 		used = 0
 	}
 	for i, r := range text {
+		if r == '\n' {
+			// 段结束：强制换行；后续段按续行渲染
+			endLine()
+			if width > 3 {
+				indent = "  "
+				avail = width - 2
+			}
+			continue
+		}
 		w := runewidth.RuneWidth(r)
 		if w <= 0 {
 			continue
 		}
-		if used+w > width {
+		if used+w > avail {
 			endLine()
 		}
 		st := base
@@ -861,14 +1046,17 @@ func (m *Model) viewHelp(out []string) []string {
 		"   c               清除筛选与高亮",
 		"   t               按时间跳转：14:00 或 2026-12-31 14:00:00",
 		"   b               返回日志列表",
+		"   R               重载配置文件（新配置在重新打开日志后生效）",
 		"   q               退出",
 		"",
 		" 【日志列表】",
 		"   ↑ ↓             选择日志",
 		"   Enter           打开",
 		"   /               搜索日志（按名称或路径）",
+		"   R               重载配置文件并重新扫描日志清单",
 		"   q               退出",
 		"",
+		" 列表页每 2 秒自动扫描一次配置，新产生的日志文件会自动出现",
 		" 按任意键关闭帮助",
 	}
 	for i := 0; i < len(out) && i < len(lines); i++ {
@@ -1072,6 +1260,8 @@ func (m *Model) handleListKey(ev keyEvent) bool {
 			m.listSearching = true
 			m.listSearch = ""
 			m.sel = 0
+		case 'R':
+			m.reloadConfig()
 		case '?':
 			m.showHelp = true
 		}
@@ -1095,6 +1285,7 @@ func (m *Model) resetSearch() {
 	m.searchKey = ""
 	m.searchHits = nil
 	m.searchHitIdx = 0
+	m.searchCurOff = -1
 	m.searchRunning = false
 	m.searchCancel = nil
 	m.searchHitCh = nil
@@ -1149,14 +1340,19 @@ func (m *Model) jumpSearchHit(next bool) {
 		return
 	}
 
+	// 已定位过命中时以「当前命中偏移」为基准，保证同一条记录内的多个命中也能逐个前进
+	base := m.topOff
+	if m.searchCurOff >= 0 {
+		base = m.searchCurOff
+	}
 	idx := -1
 	if next {
-		pos := sort.Search(len(m.searchHits), func(i int) bool { return m.searchHits[i] > m.topOff })
+		pos := sort.Search(len(m.searchHits), func(i int) bool { return m.searchHits[i] > base })
 		if pos < len(m.searchHits) {
 			idx = pos
 		}
 	} else {
-		pos := sort.Search(len(m.searchHits), func(i int) bool { return m.searchHits[i] >= m.topOff })
+		pos := sort.Search(len(m.searchHits), func(i int) bool { return m.searchHits[i] >= base })
 		if pos > 0 {
 			idx = pos - 1
 		}
@@ -1166,11 +1362,14 @@ func (m *Model) jumpSearchHit(next bool) {
 		return
 	}
 
-	off := m.searchHits[idx]
-	m.src.loadFrom(off)
+	hitOff := m.searchHits[idx]
+	// multiline 下命中可能是堆栈续行：显示时回到该记录的首行，但基准仍按命中偏移推进
+	viewOff := m.src.recordStartBefore(hitOff)
+	m.src.loadFrom(viewOff)
 	m.follow = false
-	m.topOff = off
+	m.topOff = viewOff
 	m.unread = 0
+	m.searchCurOff = hitOff
 	m.searchHitIdx = idx + 1
 	if m.searchRunning {
 		m.setNotice(fmt.Sprintf("命中 %d/%d（搜索中）", m.searchHitIdx, len(m.searchHits)))
@@ -1246,6 +1445,8 @@ func (m *Model) handleLogKey(ev keyEvent) bool {
 			m.setNotice("已清除筛选")
 		case 'b':
 			m.backToList()
+		case 'R':
+			m.reloadConfig()
 		case '?':
 			m.showHelp = true
 		}
@@ -1259,7 +1460,7 @@ func (m *Model) openEntry(e *Entry) {
 		m.src.Close()
 	}
 	m.cur = e
-	m.src = OpenSource(e.Path, m.cfg)
+	m.src = OpenSource(e.Path, m.cfg, e.Multiline)
 	m.follow = true
 	m.topOff = 0
 	m.unread = 0

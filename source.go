@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"io"
 	"os"
+	"strings"
+	"time"
 )
 
-// Line 是内存中的一行日志。
+// Line 是内存中的一行日志。multiline 开启时它是「逻辑行」：
+// 一条记录行加上它后面所有不以时间戳开头的续行，text 内用 "\n" 分隔。
 type Line struct {
-	text    string // 已做制表符展开、控制字符清理
+	text    string // 已做制表符展开、控制字符清理；逻辑行内含 "\n"
 	off     int64  // 行首在文件中的字节偏移（唯一标识一行）
 	end     int64  // 行尾之后（含换行）的字节偏移
 	partial bool   // 文件末尾尚未换行的残行
@@ -16,10 +19,11 @@ type Line struct {
 
 // LogSource 是单个日志文件的数据源：只读、分块读取、环形缓冲，不把整个文件读进内存。
 type LogSource struct {
-	path     string
-	timeFmt  string
-	chunk    int // 单次读取块大小（字节）
-	maxLines int // 跟随模式保留行数
+	path      string
+	timeFmt   string
+	chunk     int  // 单次读取块大小（字节）
+	maxLines  int  // 跟随模式保留行数
+	multiline bool // 是否把续行并入上一条逻辑行（堆栈聚合）
 
 	f    *os.File
 	info os.FileInfo
@@ -32,7 +36,7 @@ type LogSource struct {
 	ver      uint64 // 行缓冲变更计数（界面过滤结果缓存的失效依据）
 }
 
-func OpenSource(path string, cfg *Config) *LogSource {
+func OpenSource(path string, cfg *Config, multiline bool) *LogSource {
 	maxLines := defaultMaxLines
 	chunkKB := defaultChunkKB
 	timeFmt := ""
@@ -45,7 +49,7 @@ func OpenSource(path string, cfg *Config) *LogSource {
 		}
 		timeFmt = cfg.TimeFormat
 	}
-	s := &LogSource{path: path, timeFmt: timeFmt, maxLines: maxLines, chunk: chunkKB * 1024}
+	s := &LogSource{path: path, timeFmt: timeFmt, maxLines: maxLines, chunk: chunkKB * 1024, multiline: multiline}
 	s.loadTail()
 	return s
 }
@@ -93,6 +97,93 @@ func sanitizeText(raw []byte) string {
 		}
 	}
 	return b.String()
+}
+
+// firstSeg 取逻辑行的首个物理段（物理行本身不含 "\n"，只有合并后的逻辑行才有）。
+func firstSeg(text string) string {
+	if i := strings.IndexByte(text, '\n'); i >= 0 {
+		return text[:i]
+	}
+	return text
+}
+
+// modTime 返回用于推断 syslog 年份的文件修改时间（文件信息缺失时返回零值）。
+func (s *LogSource) modTime() time.Time {
+	if s.info != nil {
+		return s.info.ModTime()
+	}
+	return time.Time{}
+}
+
+// isRecordStart 判断一行是否是逻辑记录的起点：行首能用 parseLineTime 解析出时间戳即为新记录起点，
+// 否则是上一条记录的续行（Java 堆栈、Python traceback 等）。
+// 兼容时间戳被方括号包裹的常见格式，如 [2027-01-01 22:00:00] ERROR ...
+func (s *LogSource) isRecordStart(text string) bool {
+	head := firstSeg(text)
+	if _, ok := parseLineTime(head, s.timeFmt, s.modTime()); ok {
+		return true
+	}
+	if len(head) > 1 && head[0] == '[' {
+		if _, ok := parseLineTime(head[1:], s.timeFmt, s.modTime()); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// recordStartBefore 返回 off 所在逻辑记录的起点偏移：off 所在行若是续行，
+// 向前（最多 64KB）回溯到最近一条记录起点；未开启 multiline、找不到或已在文件开头时返回 off 本身。
+// 供全文件搜索命中跳转使用，避免跳到堆栈中间看不到记录首行。
+func (s *LogSource) recordStartBefore(off int64) int64 {
+	if !s.multiline || s.f == nil || off <= 0 {
+		return off
+	}
+	head := make([]byte, 64)
+	n, _ := s.f.ReadAt(head, off)
+	if n > 0 && s.isRecordStart(sanitizeText(head[:n])) {
+		return off
+	}
+	const back = 64 * 1024
+	st := off - back
+	if st < 0 {
+		st = 0
+	}
+	buf := make([]byte, off-st)
+	n, _ = s.f.ReadAt(buf, st)
+	buf = buf[:n]
+	lines := splitLines(buf, st)
+	for i := len(lines) - 1; i >= 0; i-- {
+		if s.isRecordStart(lines[i].text) {
+			return lines[i].off
+		}
+	}
+	if st == 0 {
+		return 0
+	}
+	return off
+}
+
+// appendLogical 把一批物理行按「记录起点 / 续行」合并成逻辑行后追加到 dst：
+//   - 行首能解析出时间戳的是新记录起点，另起一条逻辑行；
+//   - 否则是续行，并入上一条逻辑行：text 用 "\n" 连接，end / partial 取续行的值；
+//   - dst 为空时的续行（缓冲区开头的孤儿续行）无法判定归属，保留为独立逻辑行，绝不吞掉。
+//
+// multiline 未开启时直接原样追加，不做任何解析判定，行为与开销都与原来完全一致。
+func (s *LogSource) appendLogical(dst []Line, phys []Line) []Line {
+	if !s.multiline {
+		return append(dst, phys...)
+	}
+	for _, p := range phys {
+		if len(dst) > 0 && !s.isRecordStart(p.text) {
+			last := &dst[len(dst)-1]
+			last.text += "\n" + p.text
+			last.end = p.end
+			last.partial = p.partial
+			continue
+		}
+		dst = append(dst, p)
+	}
+	return dst
 }
 
 // scanFileMatches 顺序扫描整个文件，按文件顺序产出命中行的行首偏移。
@@ -207,6 +298,11 @@ func (s *LogSource) loadTail() {
 	n, _ := f.ReadAt(data, startOff)
 	data = data[:n]
 	lines := splitLines(data, startOff)
+	if s.multiline {
+		// 起始偏移对齐到行首后，开头可能落在某条记录的续行上：这些孤儿续行无法判定归属，
+		// 保留为独立逻辑行（绝不吞掉），且后续记录起点一定另起一条逻辑行，不会被错误并入它们。
+		lines = s.appendLogical(make([]Line, 0, len(lines)), lines)
+	}
 	if len(lines) > s.maxLines {
 		lines = lines[len(lines)-s.maxLines:]
 	}
@@ -221,25 +317,29 @@ func (s *LogSource) loadTail() {
 }
 
 // poll 检查文件变化并增量追加新行。返回新增行数；reloaded 表示发生了轮转/重置/突增，已整块重载。
-func (s *LogSource) poll() (added int, reloaded bool) {
+// poll 检查文件变化并增量追加新行。
+// 返回值：added 为新增逻辑行数（续行并入上一条时可能为 0，内容有变化时调用方据此判断刷新），
+// reloaded 表示发生了轮转/重置/突增并已整块重载，
+// fresh 是本次新增的物理行文本（按文件顺序，供 --follow 逐行输出，避免逻辑行合并导致的重复输出）。
+func (s *LogSource) poll() (added int, reloaded bool, fresh []string) {
 	fi, err := os.Stat(s.path)
 	if err != nil {
-		return 0, false
+		return 0, false, nil
 	}
 	if !s.exists || s.f == nil || s.info == nil || !os.SameFile(s.info, fi) || fi.Size() < s.bufEnd {
 		s.loadTail()
-		return 0, true
+		return 0, true, nil
 	}
 	size := fi.Size()
 	if size <= s.bufEnd {
-		return 0, false
+		return 0, false, nil
 	}
 	if size-s.bufEnd > int64(s.chunk)*8 {
 		// 增量过大（日志突增）：直接重载尾部，避免一次吃掉太多
 		s.loadTail()
-		return 0, true
+		return 0, true, nil
 	}
-	// 尾部若有未换行的残行：回退到残行起点重新读
+	// 尾部若有未换行的残行：回退到残行起点重新读（逻辑行的 off 是记录起点，回退后整条记录重读）
 	if n := len(s.ring); n > 0 && s.ring[n-1].partial {
 		s.bufEnd = s.ring[n-1].off
 		s.ring = s.ring[:n-1]
@@ -247,15 +347,26 @@ func (s *LogSource) poll() (added int, reloaded bool) {
 	buf := make([]byte, size-s.bufEnd)
 	n, _ := s.f.ReadAt(buf, s.bufEnd)
 	if n <= 0 {
-		return 0, false
+		return 0, false, nil
 	}
 	buf = buf[:n]
 	newLines := splitLines(buf, s.bufEnd)
 	s.bufEnd += int64(n)
 	s.fileSize = size
-	s.ring = append(s.ring, newLines...)
+	fresh = make([]string, 0, len(newLines))
+	for _, l := range newLines {
+		fresh = append(fresh, l.text)
+	}
+	before := len(s.ring)
+	// 新块首行若是续行，并入 ring 末尾的上一条逻辑行，而不是新起一条
+	s.ring = s.appendLogical(s.ring, newLines)
 	s.ver++
-	return len(newLines), false
+	added = len(s.ring) - before
+	if added == 0 && len(newLines) > 0 {
+		// 新增内容全部是续行、已并入上一条逻辑行：内容有变化，仍报告 1 条让调用方刷新
+		added = 1
+	}
+	return added, false, fresh
 }
 
 // trimHead 把行缓冲截回到 maxLines 行（跟随模式下使用）。
@@ -304,6 +415,20 @@ func (s *LogSource) loadBefore() int {
 	if len(lines) == 0 {
 		return 0
 	}
+	if s.multiline {
+		// 新块开头可能落在某条记录中间：孤儿续行保留为独立逻辑行，不吞掉
+		lines = s.appendLogical(make([]Line, 0, len(lines)), lines)
+		// 新块末尾若是「未闭合的记录」且 ring 开头第一条是续行：
+		// 把 ring 开头那条并入新块末尾的逻辑行（续行并入上一条，end/partial 取续行的值）
+		if len(s.ring) > 0 && !s.isRecordStart(s.ring[0].text) {
+			last := &lines[len(lines)-1]
+			head := s.ring[0]
+			last.text += "\n" + head.text
+			last.end = head.end
+			last.partial = head.partial
+			s.ring = s.ring[1:]
+		}
+	}
 	newRing := make([]Line, 0, len(lines)+len(s.ring))
 	newRing = append(newRing, lines...)
 	newRing = append(newRing, s.ring...)
@@ -333,6 +458,7 @@ func (s *LogSource) loadFrom(off int64) {
 		off = size
 	}
 	s.ring = s.ring[:0]
+	s.info = fi
 	maxBytes := int64(s.maxLines)*2048 + int64(s.chunk)
 	if maxBytes > 64<<20 {
 		maxBytes = 64 << 20
@@ -345,12 +471,16 @@ func (s *LogSource) loadFrom(off int64) {
 	n, _ := s.f.ReadAt(data, off)
 	data = data[:n]
 	lines := splitLines(data, off)
+	// 时间跳转定位到的就是记录起点：直接从该偏移起合并即可，无需特殊处理。
+	// 若定位偏移本身落在续行上（如全文件搜索命中的续行），它会作为孤儿续行保留为独立逻辑行。
+	if s.multiline {
+		lines = s.appendLogical(make([]Line, 0, len(lines)), lines)
+	}
 	if len(lines) > s.maxLines {
 		lines = lines[:s.maxLines]
 	}
 	s.ring = append(s.ring, lines...)
 	s.fileSize = size
-	s.info = fi
 	if len(s.ring) > 0 {
 		s.bufStart = s.ring[0].off
 		s.bufEnd = s.ring[len(s.ring)-1].end
